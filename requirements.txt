@@ -1,0 +1,13 @@
+# Gmail API
+google-api-python-client>=2.100.0
+google-auth-oauthlib>=1.1.0
+google-auth-httplib2>=0.2.0
+
+# LLM（阿里百炼 / Ollama，均兼容 OpenAI 接口）
+openai>=1.0.0
+
+# 向量检索（VectorStore 余弦相似度运算）
+numpy>=1.24.0
+
+# 环境变量
+python-dotenv>=1.0.0

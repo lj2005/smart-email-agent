@@ -1,0 +1,71 @@
+# ============================================================
+# Smart Email Agent —— Git 忽略规则
+# ------------------------------------------------------------
+
+# ---------- 敏感凭据（切勿提交）----------
+# Gmail OAuth 客户端密钥（从 Google Cloud Console 下载）
+credentials.json
+# Gmail OAuth Token（授权后自动生成，含访问令牌）
+token.json
+# 通配：避免任何凭据文件泄露
+*credentials*.json
+*token*.json
+# 任何位置的 .env 文件
+.env
+*.env
+
+# ---------- 运行时数据（含用户邮件任务/向量数据，切勿提交）----------
+data/*.json
+data/*.db
+data/*.sqlite
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.eggs/
+build/
+dist/
+develop-eggs/
+.installed.cfg
+MANIFEST
+
+# ---------- 虚拟环境 ----------
+venv/
+.venv/
+env/
+ENV/
+
+# ---------- 测试 / 覆盖率 ----------
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# ---------- 前端 ----------
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ---------- IDE / 编辑器 ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---------- 其他 ----------
+*.sqlite
+*.db
+.cache/
