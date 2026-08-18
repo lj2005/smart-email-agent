@@ -373,6 +373,193 @@ npm run dev
 
 ---
 
+## 🛠️ 我和 AI 协作搭建这个 Agent 的过程
+
+> 本节记录项目从「初版搭建完成」到「功能完善 + 开源」的完整协作过程。所有功能迭代、Bug 修复、架构优化均在 AI 辅助下完成，按时间线复盘，便于回溯设计决策与踩坑经验。
+
+### 📌 协作背景
+
+| 项 | 说明 |
+|----|------|
+| 角色 | 我（需求方 + 验收方） + AI（实现 + 测试 + 排查） |
+| 协作方式 | 自然语言描述问题 → AI 读代码定位根因 → 给出修改方案 → 我验收 → 浏览器实操验证 |
+| 工具链 | Trae IDE + AI 编码助手（含浏览器自动化、Shell、MCP 工具） |
+| 代码现状 | 128 个文件，约 30000 行，4 Agent + React 前端 + FastAPI 后端 |
+
+---
+
+### 📅 阶段一：核心 Bug 修复（Agent 输出质量）
+
+初版 Agent 跑通后，发现多个影响输出质量的问题，逐一修复。
+
+#### Bug 1：分类器置信度超出 0-1 范围
+
+- **现象**：分类器返回 `confidence = 1.7`，不符合 [0, 1] 约定
+- **根因**：LLM 偶发返回大于 1 的浮点数，代码未做边界钳制
+- **修复**：在 [email_classifier.py](agents/classifiers/email_classifier.py) 的 `_sanitize_result()` 中加边界判断，`<0` → `0`，`>1` → `1`；同时在 system_prompt 明确「confidence 必须是 0.0-1.0」
+- **教训**：**LLM 输出永远不能假设符合约束**，所有数值字段必须 sanitize
+
+#### Bug 2：摘要器多「大家好」
+
+- **现象**：生成的摘要开头出现重复问候语，如「大家好大家好，本周例会...」
+- **根因**：邮件原文已有「大家好」问候，摘要器拼接时未去除
+- **修复**：在 [email_summarizer.py](agents/summarizers/email_summarizer.py) 新增 `_strip_greetings()` 方法，处理开头和中间位置的问候语，短邮件路径也调用
+- **教训**：摘要生成要主动去噪，而非原样拼接
+
+#### Bug 3：草稿没存（action_items 有，但草稿为空）
+
+- **现象**：处理结果 JSON 中有 `action_items`，但草稿箱里看不到草稿
+- **根因**：`DraftService.create_from_process_result()` 未被正确调用
+- **修复**：在 [email_orchestrator.py](agents/orchestrator/email_orchestrator.py) 的 `process_one()` 加日志确认调用链路，并在批量处理状态接口加 `_drafts_saved` 幂等标记，避免重复处理时跳过草稿写入
+
+---
+
+### 📅 阶段二：显示与交互问题修复
+
+#### Bug 4：草稿置信度显示 170
+
+- **现象**：草稿卡片置信度显示 170（应为 0-100 或 0-1）
+- **根因**：drafter 的 `calculate_confidence()` 返回原始分未归一化
+- **修复**：在 [email_drafter.py](agents/drafters/email_drafter.py) 将 score 归一化到 0-100
+
+#### Bug 5：摘要显示异常
+
+- **现象**：摘要前端显示格式错乱
+- **修复**：调整摘要数据结构 + 前端渲染逻辑
+
+---
+
+### 📅 阶段三：前端性能与状态管理优化
+
+这一阶段重点解决用户体验问题，是协作中改动最大的部分。
+
+#### 优化 6：收件箱返回重复请求
+
+- **现象**：从其他页面切回收件箱，每次都重新发请求，等待时间长
+- **根因**：React 路由切换时组件卸载重建，丢失已加载的数据
+- **方案**：改用 **React keep-alive 模式**
+  - 在 [App.tsx](frontend/src/App.tsx) 用 `mounted` 状态集合管理已访问页面
+  - 通过 CSS `hidden` 控制显隐，而非卸载组件
+  - 切回收件箱直接显示缓存数据，不发新请求
+- **效果**：页面切换秒级响应，无白屏等待
+
+#### 优化 7：任务看板 / 草稿箱自动刷新
+
+- **现象**：AI 处理后，任务看板和草稿箱需手动刷新才看到新内容
+- **修复**：为 TaskBoardPage、DraftsPage 加 `visible` prop
+  - `useEffect` 监听 `visible` 变化（false → true），自动触发 `load()`
+  - 切回页面时自动加载最新数据，无需手动点刷新
+
+#### Bug 8：草稿删除逻辑错误
+
+- **现象**：点第一封草稿的删除按钮，删的是列表最末尾的草稿
+- **根因**：删除回调闭包捕获了循环变量，索引错位
+- **修复**：在 [App.tsx](frontend/src/App.tsx) 修正删除回调，确保传 `draft.id` 而非循环索引
+
+#### Bug 9：任务看板 / 草稿箱重复数据
+
+- **现象**：AI 分析一次邮件，任务看板和草稿箱出现多张重复卡片
+- **根因**：批量处理时幂等性失效，同一封邮件被多次写入
+- **修复**：
+  - [task_store.py](external/task_store.py) 的 `add()` 加基于 `source_email_id + action` 的去重
+  - [process.py](backend/api/routes/process.py) 加 `_drafts_saved` 标记，避免重复处理时跳过草稿写入
+
+---
+
+### 📅 阶段四：跨页面状态一致性
+
+#### Bug 10：收件箱处理状态显示问题
+
+- **现象**：AI 处理后点「查看详情」，收件箱里这封邮件没有显示「已处理」徽章
+- **根因**：后端 `process_selected` 把邮件 id 清空，处理结果缺少原始 email_id，前端无法回溯标记
+- **修复**：
+  - 在 [App.tsx](frontend/src/App.tsx) 的 `batchProcess` 中直接记录选中邮件 ID 集合
+  - 处理完成后直接标记为「已处理」，不依赖后端返回结构
+  - `processedIds` 跨页面持久保留，切换不丢失
+
+#### Bug 11：任务卡片数量正确但需手动刷新
+
+- **现象**：处理完邮件后，任务看板数量对，但要手动刷新才看到
+- **修复**：引入 `processVersion` 计数器跨页面通信
+  - ProcessPage 处理完成时调用 `onProcessingComplete()`，计数器 +1
+  - InboxPage、TaskBoardPage 监听 `processVersion` 变化，自动触发刷新
+  - 实现「处理完成 → 多页面同步更新」的联动效果
+
+---
+
+### 📅 阶段五：功能扩展
+
+#### 功能 12：草稿邮件文字编辑
+
+- **需求**：用户希望对 AI 生成的草稿进行二次编辑
+- **实现**：
+  - **后端**：[draft_service.py](backend/services/draft_service.py) 新增 `update()` 方法，支持部分更新（subject / to / cc / body / tone），线程安全
+  - **后端**：[drafts.py](backend/api/routes/drafts.py) 新增 `PUT /api/drafts/{draft_id}` 路由
+  - **前端**：[App.tsx DraftsPage](frontend/src/App.tsx) 草稿卡片加编辑按钮，进入编辑模式后显示表单（主题 / 收件人 / 抄送 / 正文 + 字符计数），保存调用 PUT 接口，乐观更新
+- **验证**：编辑内容保存后刷新页面，数据持久化正常
+
+---
+
+### 📅 阶段六：文档与开源
+
+#### 任务 13：生成 README.md
+
+- 按 12 个章节结构生成完整 README（项目简介 / 核心功能 / 技术栈 / 架构设计 / 项目结构 / 快速开始 / API 概览 / 效果展示 / 未来规划 / 贡献指南 / 许可证）
+- 同步生成 `.env.example`（之前缺失）
+- 风格：中文 + 适当 emoji + Badge 徽章 + 表格 + 代码块标语言
+
+#### 任务 14：浏览器自动截图替换占位符
+
+- 用浏览器自动化工具，启动前后端服务后逐页截图：
+  1. 导航到收件箱 → 截 `overview.png` / `inbox.png`
+  2. 选邮件 → 点 AI 处理 → 点查看详情 → 截 `process-result.png`
+  3. 切草稿箱 → 点编辑 → 截 `draft-editor.png`
+  4. 切任务看板 → 截 `task-board.png`
+- 5 张截图全部保存到 `screenshots/`，替换 README 中的占位符
+- **难点**：`browser_take_screenshot` 工具偶发 IDE Command timeout，通过拆分操作步骤（导航 → 等待 → 单独截图）绕过
+
+#### 任务 15：推送到 GitHub
+
+- **推送前安全检查**：
+  - 扫描硬编码 `sk-*` API Key：0 处命中
+  - 扫描 `client_secret` / `refresh_token` 真实值：0 处命中
+  - `git check-ignore` 验证 5 个敏感文件全部被忽略
+  - 暂存区 128 个文件，无敏感文件
+- **.gitignore 补充**：原文件漏了 `data/*.json`，补充避免用户任务数据泄露
+- **代理配置**：用户 `.env` 配了代理 `127.0.0.1:10808`，但 git 默认不读 `.env`，为仓库设置 `http.proxy` / `https.proxy`
+- **推送结果**：`0045f6a feat: 初始化智能邮件Agent项目` → `origin/main`，128 个文件，29858 行
+
+---
+
+### 🎯 协作方法论总结
+
+整个协作过程验证了几条关键经验：
+
+| 原则 | 说明 |
+|------|------|
+| **LLM 输出不可信** | confidence、分类、字段格式都需要 sanitize，不能假设 LLM 严格遵守 prompt |
+| **幂等性优先** | 任何可能被重复调用的接口（批量处理、任务写入）都要有去重机制，基于业务唯一键（如 `source_email_id + action`） |
+| **前端状态保活** | 频繁切换的页面用 keep-alive 模式（CSS 显隐）比组件卸载重建体验好得多 |
+| **跨页面通信用计数器** | 比轮询 / WebSocket 简单，适合「一次性通知多页面刷新」场景 |
+| **推送前必须安全扫描** | 硬编码密钥扫描 + `git check-ignore` 验证 + 暂存区敏感文件检查，三重保险 |
+| **AI 协作分工** | AI 负责「读代码定位根因 + 给方案 + 写代码 + 浏览器验证」，人负责「描述问题 + 验收结果 + 决策方向」 |
+
+---
+
+### 📊 最终成果
+
+| 指标 | 数值 |
+|------|------|
+| 协作修复 Bug 数 | 11 个 |
+| 新增功能 | 1 个（草稿编辑） |
+| 生成文档 | README.md + .env.example |
+| 自动截图 | 5 张 |
+| 提交文件数 | 128 个 |
+| 代码总行数 | ~30000 行 |
+| 推送 commit | `0045f6a feat: 初始化智能邮件Agent项目` |
+
+---
+
 ## 🤝 贡献指南
 
 欢迎提交 Issue 和 Pull Request！
