@@ -1,39 +1,20 @@
 """
-TaskStore —— 任务看板的 JSON 文件持久化存储。
+TaskStore —— 任务看板的 SQLite 持久化存储。
 
-设计目标：
-    不依赖数据库，仅用 JSON 文件 + 文件锁实现线程安全读写，
-    提供任务卡片的 CRUD，并支持按规则排序。
+存储：data/tasks.db（SQLite）
+特性：
+    - 启动时自动建表（IF NOT EXISTS）
+    - threading.Lock 保证线程安全
+    - 幂等去重：基于 source_email_id + action 联合去重
+    - 索引：source_email_id、created_at、status 加速查询
+    - 排序：未完成在前（deadline 升序 → priority → created_at DESC），已完成置末尾
 
-存储结构（data/tasks.json）：
-    {
-      "tasks": [
-        {
-          "id": "uuid-xxx",
-          "action": "给张三回复确认参会",
-          "deadline": "2026-08-18 18:00",
-          "priority": "high",
-          "assignee": "罗婧",
-          "source_email": {"id": "msg-123", "subject": "...", "sender": "...", "date": "..."},
-          "source_text": "邮件原文片段",
-          "note": "需要提前准备PPT",
-          "completed": false,
-          "completed_at": null,
-          "created_at": 1755273600.0,
-          "updated_at": 1755273600.0
-        },
-        ...
-      ]
-    }
-
-排序规则（在 list_sorted 中统一执行）：
-    - 未完成：按 deadline（None 排最后，视为无限远）同截止日期再按 priority high>medium>low 再按 created_at DESC
-    - 已完成：置灰 + 排最末尾，按 completed_at DESC（刚完成的在上）
+兼容：保持原有 API 接口不变（add/get/update/delete/list_sorted/count），
+      返回 dict 格式与原 JSON 版本一致（含 source_email 嵌套字典、completed bool 等）。
 """
 
 import os
-import re
-import json
+import sqlite3
 import time
 import uuid
 import logging
@@ -77,7 +58,6 @@ def _deadline_to_sort_key(dl: Optional[str]) -> float:
     if not s:
         return float("inf")
     try:
-        # 常见格式：YYYY-MM-DD HH:MM 或 YYYY-MM-DD
         import datetime as _dt
         s = s.replace("/", "-").replace(".", "-")
         if len(s) >= 16 and s[10] in (" ", "T"):
@@ -95,70 +75,111 @@ def _deadline_to_sort_key(dl: Optional[str]) -> float:
 # TaskStore
 # ----------------------------------------------------------------------------
 class TaskStore:
-    """JSON 持久化的任务看板存储（线程安全）。"""
+    """SQLite 持久化的任务看板存储（线程安全）。"""
 
-    DEFAULT_STORE_PATH = "data/tasks.json"
+    DEFAULT_DB_PATH = "data/tasks.db"
 
-    def __init__(self, store_path: Optional[str] = None, autoload: bool = True):
-        if store_path is None:
-            store_path = self.DEFAULT_STORE_PATH
-        self.store_path = self._resolve_path(store_path)
-        self._tasks: Dict[str, Dict[str, Any]] = {}   # id → task dict
+    def __init__(self, db_path: Optional[str] = None, autoload: bool = True):
+        # autoload 保留兼容（SQLite 无需显式 load，启动即查库）
+        self.db_path = self._resolve_path(db_path or self.DEFAULT_DB_PATH)
         self._lock = threading.Lock()
-
-        logger.info("TaskStore 初始化：store_path = %s", self.store_path)
-        if autoload:
-            self.load()
+        self._init_db()
+        logger.info("TaskStore 初始化：db_path = %s", self.db_path)
 
     # ------------------------------------------------------------------
     # 路径解析
     # ------------------------------------------------------------------
     @staticmethod
-    def _resolve_path(store_path: str) -> str:
-        p = Path(store_path)
+    def _resolve_path(db_path: str) -> str:
+        p = Path(db_path)
         if p.is_absolute():
             return str(p)
         root = Path(__file__).resolve().parents[1]
         return str(root / p)
 
     # ------------------------------------------------------------------
-    # 持久化：save / load
+    # 初始化数据库
+    # ------------------------------------------------------------------
+    def _init_db(self) -> None:
+        store_dir = os.path.dirname(self.db_path)
+        if store_dir:
+            os.makedirs(store_dir, exist_ok=True)
+        with self._lock:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS tasks (
+                        task_id           TEXT PRIMARY KEY,
+                        source_email_id   TEXT NOT NULL DEFAULT '',
+                        source_subject    TEXT NOT NULL DEFAULT '',
+                        source_sender     TEXT NOT NULL DEFAULT '',
+                        source_date       TEXT NOT NULL DEFAULT '',
+                        action            TEXT NOT NULL DEFAULT '',
+                        deadline          TEXT,
+                        assignee          TEXT NOT NULL DEFAULT '待定',
+                        priority          TEXT NOT NULL DEFAULT 'medium',
+                        status            TEXT NOT NULL DEFAULT 'pending',
+                        remark            TEXT NOT NULL DEFAULT '',
+                        source_text       TEXT NOT NULL DEFAULT '',
+                        completed_at      REAL,
+                        created_at        REAL NOT NULL DEFAULT 0,
+                        updated_at        REAL NOT NULL DEFAULT 0
+                    )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_source_email_id ON tasks(source_email_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+                # 幂等去重唯一索引（source_email_id + action）
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_email_action ON tasks(source_email_id, action)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # 数据库连接
+    # ------------------------------------------------------------------
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # ------------------------------------------------------------------
+    # 行 → dict（保持原 JSON 版本格式）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["task_id"],
+            "action": row["action"],
+            "deadline": row["deadline"],
+            "priority": row["priority"],
+            "assignee": row["assignee"],
+            "source_email": {
+                "id": row["source_email_id"],
+                "subject": row["source_subject"],
+                "sender": row["source_sender"],
+                "date": row["source_date"],
+            } if row["source_email_id"] or row["source_subject"] else None,
+            "source_text": row["source_text"],
+            "note": row["remark"],
+            "completed": row["status"] == "done",
+            "completed_at": row["completed_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    # ------------------------------------------------------------------
+    # 持久化：save / load（保留接口兼容，SQLite 无实际操作）
     # ------------------------------------------------------------------
     def save(self) -> None:
-        with self._lock:
-            tasks_list = list(self._tasks.values())
-        try:
-            store_dir = os.path.dirname(self.store_path)
-            if store_dir:
-                os.makedirs(store_dir, exist_ok=True)
-            with open(self.store_path, "w", encoding="utf-8") as f:
-                json.dump({"tasks": tasks_list}, f, ensure_ascii=False, indent=2)
-            logger.info("已保存 %d 条任务到 %s", len(tasks_list), self.store_path)
-        except Exception as e:
-            logger.error("保存任务存储失败：%s", e)
-            raise
+        """SQLite 自动持久化，此方法保留兼容性，无实际操作。"""
+        return None
 
     def load(self) -> None:
-        with self._lock:
-            if not os.path.exists(self.store_path):
-                logger.debug("存储文件不存在，跳过加载：%s", self.store_path)
-                self._tasks = {}
-                return
-            try:
-                with open(self.store_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                raw = data.get("tasks", []) if isinstance(data, dict) else data
-                new_map: Dict[str, Dict[str, Any]] = {}
-                for t in raw:
-                    tid = t.get("id")
-                    if not tid:
-                        continue
-                    new_map[tid] = t
-                self._tasks = new_map
-                logger.info("已加载 %d 条任务 from %s", len(self._tasks), self.store_path)
-            except Exception as e:
-                logger.error("加载任务存储失败：%s", e)
-                self._tasks = {}
+        """SQLite 启动时已查库，此方法保留兼容性，无实际操作。"""
+        return None
 
     # ------------------------------------------------------------------
     # CRUD
@@ -174,126 +195,161 @@ class TaskStore:
         source_text: str = "",
     ) -> Dict[str, Any]:
         """
-        创建一条新任务并写入 JSON。返回创建好的完整 dict。
-        幂等：同一邮件(source_email.id) + 同 action 描述，直接返回已存在的任务，不重复创建。
+        创建一条新任务并写入 SQLite。返回创建好的完整 dict。
+        幂等：同一邮件(source_email.id) + 同 action，直接返回已存在的任务，不重复创建。
         """
         action_clean = (action or "").strip()
         if not action_clean:
             raise ValueError("action 不能为空")
         source_email_clean = dict(source_email) if source_email else None
         source_email_id = (source_email_clean.get("id") if source_email_clean else "") or ""
+        source_subject = (source_email_clean.get("subject") if source_email_clean else "") or ""
+        source_sender = (source_email_clean.get("sender") if source_email_clean else "") or ""
+        source_date = (source_email_clean.get("date") if source_email_clean else "") or ""
         deadline_clean = (deadline or "").strip() or None
         priority_clean = priority if priority in ("high", "medium", "low") else "medium"
         assignee_clean = (assignee or "待定").strip()
         source_text_clean = (source_text or "").strip()
 
-        # ============ 幂等去重：同一邮件的同一 action 只保留一条 ============
-        with self._lock:
-            for existing in self._tasks.values():
-                existing_source = existing.get("source_email") or {}
-                existing_source_id = (existing_source.get("id") if existing_source else "") or ""
-                existing_action = (existing.get("action") or "").strip()
-                # 匹配条件：同 source_email_id + 同 action 文本（完全一致）
-                if source_email_id and existing_source_id == source_email_id:
-                    if existing_action == action_clean:
-                        logger.info(
-                            "TaskStore.add 幂等跳过：任务已存在 id=%s action=%s",
-                            existing.get("id"), action_clean[:30],
-                        )
-                        return dict(existing)
-                # 兜底：无 source_email_id 时，用 (source_subject+sender+action) 做匹配
-                if not source_email_id:
-                    same_action = existing_action == action_clean
-                    same_subj = source_email_clean and existing_source and (
-                        (source_email_clean.get("subject") or "")
-                        == (existing_source.get("subject") or "")
-                    )
-                    same_sender = source_email_clean and existing_source and (
-                        (source_email_clean.get("sender") or "")
-                        == (existing_source.get("sender") or "")
-                    )
-                    if same_action and same_subj and same_sender:
-                        logger.info(
-                            "TaskStore.add 兜底幂等跳过：id=%s action=%s",
-                            existing.get("id"), action_clean[:30],
-                        )
-                        return dict(existing)
-
         now = time.time()
         new_id = uuid.uuid4().hex
-        task: Dict[str, Any] = {
-            "id": new_id,
-            "action": action_clean,
-            "deadline": deadline_clean,
-            "priority": priority_clean,
-            "assignee": assignee_clean,
-            "source_email": source_email_clean,
-            "source_text": source_text_clean,
-            "note": "",
-            "completed": False,
-            "completed_at": None,
-            "created_at": now,
-            "updated_at": now,
-        }
+
         with self._lock:
-            self._tasks[new_id] = task
-        try:
-            self.save()
-        except Exception:
-            pass
-        return task
+            conn = self._connect()
+            try:
+                # ============ 幂等去重：source_email_id + action ============
+                if source_email_id:
+                    cur = conn.execute(
+                        "SELECT * FROM tasks WHERE source_email_id = ? AND action = ? LIMIT 1",
+                        (source_email_id, action_clean),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        logger.info(
+                            "TaskStore.add 幂等跳过：任务已存在 id=%s action=%s",
+                            existing["task_id"], action_clean[:30],
+                        )
+                        return self._row_to_dict(existing)
+
+                # 兜底：无 source_email_id 时，用 (source_subject + sender + action) 匹配
+                if not source_email_id:
+                    cur = conn.execute(
+                        "SELECT * FROM tasks WHERE source_subject = ? AND source_sender = ? AND action = ? LIMIT 1",
+                        (source_subject, source_sender, action_clean),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        logger.info(
+                            "TaskStore.add 兜底幂等跳过：id=%s action=%s",
+                            existing["task_id"], action_clean[:30],
+                        )
+                        return self._row_to_dict(existing)
+
+                # ============ 写入新任务 ============
+                conn.execute(
+                    """INSERT INTO tasks
+                       (task_id, source_email_id, source_subject, source_sender, source_date,
+                        action, deadline, assignee, priority, status, remark, source_text,
+                        completed_at, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        new_id, source_email_id, source_subject, source_sender, source_date,
+                        action_clean, deadline_clean, assignee_clean, priority_clean,
+                        "pending", "", source_text_clean,
+                        None, now, now,
+                    ),
+                )
+                conn.commit()
+                cur = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (new_id,))
+                row = cur.fetchone()
+                return self._row_to_dict(row)
+            finally:
+                conn.close()
 
     def get(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            return self._tasks.get(task_id)
+            conn = self._connect()
+            try:
+                cur = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
+                row = cur.fetchone()
+                return self._row_to_dict(row) if row else None
+            finally:
+                conn.close()
 
     def update(self, task_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         """
-        部分更新（PATCH 语义）。支持字段：completed / note。
-        其他字段更新统一走 recreate，避免字段混乱。
+        部分更新（PATCH 语义）。支持字段：completed / note / action / deadline /
+        priority / assignee / source_text。
         """
         valid_keys = {"completed", "note", "action", "deadline", "priority", "assignee", "source_text"}
         patch = {k: v for k, v in fields.items() if k in valid_keys}
         if not patch:
             return self.get(task_id)
+
+        now = time.time()
         with self._lock:
-            task = self._tasks.get(task_id)
-            if task is None:
-                return None
-            now = time.time()
-            # 笔记长度钳制
-            if "note" in patch:
-                note_val = (patch.get("note") or "").strip()
-                # 限制 20 个字符（按 unicode 字符数计）
-                if len(note_val) > 20:
-                    note_val = note_val[:20]
-                patch["note"] = note_val
-            # 切换完成状态 → 写 completed_at
-            if "completed" in patch:
-                if patch["completed"]:
-                    if not task.get("completed_at"):
-                        task["completed_at"] = now
-                else:
-                    task["completed_at"] = None
-            task.update(patch)
-            task["updated_at"] = now
-            snapshot = dict(task)
-        try:
-            self.save()
-        except Exception:
-            pass
-        return snapshot
+            conn = self._connect()
+            try:
+                cur = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
+                row = cur.fetchone()
+                if row is None:
+                    return None
+
+                # 构造更新字段
+                updates: List[str] = []
+                params: List[Any] = []
+
+                if "note" in patch:
+                    note_val = (patch.get("note") or "").strip()
+                    if len(note_val) > 20:
+                        note_val = note_val[:20]
+                    updates.append("remark = ?")
+                    params.append(note_val)
+
+                if "completed" in patch:
+                    if patch["completed"]:
+                        updates.append("status = ?")
+                        params.append("done")
+                        if row["completed_at"] is None:
+                            updates.append("completed_at = ?")
+                            params.append(now)
+                    else:
+                        updates.append("status = ?")
+                        params.append("pending")
+                        updates.append("completed_at = ?")
+                        params.append(None)
+
+                for k in ("action", "deadline", "priority", "assignee", "source_text"):
+                    if k in patch:
+                        col = "action" if k == "action" else k
+                        updates.append(f"{col} = ?")
+                        params.append(patch[k])
+
+                updates.append("updated_at = ?")
+                params.append(now)
+                params.append(task_id)
+
+                conn.execute(
+                    f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?",
+                    params,
+                )
+                conn.commit()
+
+                cur = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
+                updated_row = cur.fetchone()
+                return self._row_to_dict(updated_row) if updated_row else None
+            finally:
+                conn.close()
 
     def delete(self, task_id: str) -> bool:
         with self._lock:
-            if task_id not in self._tasks:
-                return False
-            del self._tasks[task_id]
-        try:
-            self.save()
-        except Exception:
-            pass
-        return True
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
 
     # ------------------------------------------------------------------
     # 列表 + 排序
@@ -305,35 +361,40 @@ class TaskStore:
           2) 已完成 → 整体放最后，按 completed_at DESC
         """
         with self._lock:
-            all_tasks = [dict(t) for t in self._tasks.values()]
+            conn = self._connect()
+            try:
+                cur = conn.execute("SELECT * FROM tasks")
+                rows = cur.fetchall()
+            finally:
+                conn.close()
+
+        all_tasks = [self._row_to_dict(r) for r in rows]
 
         pending: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
         done: List[Tuple[float, Dict[str, Any]]] = []
 
         for t in all_tasks:
             if t.get("completed"):
-                done_key = float("inf") - (t.get("completed_at") or 0)
-                # 想让 completed_at 大的排在前面，用 inf - timestamp 当升序 key
                 done.append((t.get("completed_at") or 0, t))
             else:
                 dl_key = _deadline_to_sort_key(t.get("deadline"))
                 pr_key = _PRIORITY_ORDER.get(t.get("priority") or "", 99)
                 created_at = t.get("created_at") or 0
-                # 同截止日期时，priority 高在前；同优先级，新建的在前（-created_at）
-                pending.append(
-                    ((dl_key, pr_key, -created_at), t)
-                )
+                pending.append(((dl_key, pr_key, -created_at), t))
 
-        # pending 按多键升序；done 按 completed_at DESC
         pending.sort(key=lambda kv: kv[0])
         done.sort(key=lambda kv: -(kv[0] or 0))
 
-        result = [t for (_, t) in pending] + [t for (_, t) in done]
-        return result
+        return [t for (_, t) in pending] + [t for (_, t) in done]
 
     def count(self) -> int:
         with self._lock:
-            return len(self._tasks)
+            conn = self._connect()
+            try:
+                cur = conn.execute("SELECT COUNT(*) AS c FROM tasks")
+                return cur.fetchone()["c"]
+            finally:
+                conn.close()
 
 
 # ----------------------------------------------------------------------------

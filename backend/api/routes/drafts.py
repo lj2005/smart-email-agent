@@ -42,7 +42,7 @@ def list_drafts(
 ):
     """列出草稿（从新到旧）。"""
     items = drafts.list(skip=skip, limit=limit)
-    total = len(drafts._drafts)  # noqa: access underlying to get size
+    total = drafts.count()
 
     return ok(data=DraftListResponse(
         drafts=items,

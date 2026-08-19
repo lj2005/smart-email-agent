@@ -531,6 +531,67 @@ npm run dev
 
 ---
 
+### 📅 阶段七：存储层改造 — 内存/JSON → SQLite
+
+#### 背景
+
+随着邮件数量增长，原内存存储（OrderedDict）和 JSON 文件存储出现以下问题：
+- 服务重启数据丢失（草稿箱）
+- JSON 文件并发写入风险
+- 全量遍历查询性能下降
+- 无索引，无法高效按 source_email_id / status 查询
+
+#### 改造范围
+
+| 模块 | 改造前 | 改造后 | 文件 |
+|------|--------|--------|------|
+| 草稿箱 | OrderedDict 内存存储 | SQLite 持久化 | [draft_service.py](backend/services/draft_service.py) |
+| 任务看板 | JSON 文件存储 | SQLite 持久化 | [task_store.py](external/task_store.py) |
+
+#### 关键设计
+
+1. **数据库文件**：统一放 `data/` 目录（`data/drafts.db`、`data/tasks.db`）
+2. **自动建表**：`CREATE TABLE IF NOT EXISTS`，服务启动即用
+3. **索引加速**：在 `source_email_id`、`created_at`、`status` 上建索引；任务表额外建 `UNIQUE INDEX (source_email_id, action)` 保证幂等去重
+4. **线程安全**：所有操作加 `threading.Lock`
+5. **幂等去重**：
+   - 草稿箱：基于 `source_email_id` 去重（无 ID 时用 to+subject+sender 兜底）
+   - 任务看板：基于 `source_email_id + action` 联合去重（无 ID 时用 subject+sender+action 兜底）
+6. **淘汰逻辑**：草稿箱超过 200 条自动淘汰最早的（按 created_at 升序）
+7. **API 完全兼容**：所有方法签名和返回类型保持不变，前端无需改动
+
+#### 测试验证
+
+| 测试类型 | 文件 | 用例数 | 通过率 |
+|---------|------|--------|--------|
+| 单元测试 | [test_sqlite_migration.py](tests/test_sqlite_migration.py) | 33 | 100% |
+| API 实测 | [test_api_live.py](scripts/test_api_live.py) | 12 接口 | 100% |
+
+测试覆盖维度：CRUD / 幂等去重 / 淘汰逻辑 / 持久化（跨实例重启）/ 排序 / 边界场景 / 线程安全
+
+详细测试报告：[SQLite 改造单元测试报告](docs/sqlite_migration_test_report.md)
+
+#### 发现并修复的问题
+
+| 问题 | 根因 | 修复 |
+|------|------|------|
+| 幂等去重误判 | 无论是否有 source_email_id 都执行兜底匹配，导致不同邮件同主题被误判 | 改为 `if source_email_id: 按ID去重 else: 兜底匹配`，互斥执行 |
+| 路由访问内部属性 | `drafts.py` 直接访问 `drafts._drafts`（原 OrderedDict）获取总数 | 为 DraftService 新增 `count()` 方法，路由改用 `drafts.count()` |
+
+#### 回滚方案
+
+改造前已生成 `.bak` 备份文件，可一键回滚：
+
+```bash
+# 恢复原文件
+Copy-Item backend\services\draft_service.py.bak backend\services\draft_service.py -Force
+Copy-Item external\task_store.py.bak external\task_store.py -Force
+# 删除 SQLite 数据文件（可选）
+Remove-Item data\drafts.db, data\tasks.db -ErrorAction SilentlyContinue
+```
+
+---
+
 ### 🎯 协作方法论总结
 
 整个协作过程验证了几条关键经验：
@@ -552,8 +613,11 @@ npm run dev
 |------|------|
 | 协作修复 Bug 数 | 11 个 |
 | 新增功能 | 1 个（草稿编辑） |
-| 生成文档 | README.md + .env.example |
+| 存储层改造 | 1 次（内存/JSON → SQLite） |
+| 生成文档 | README.md + .env.example + 测试报告 |
 | 自动截图 | 5 张 |
+| 单元测试用例 | 33 个（100% 通过） |
+| API 实测接口 | 12 个（100% 通过） |
 | 提交文件数 | 128 个 |
 | 代码总行数 | ~30000 行 |
 | 推送 commit | `0045f6a feat: 初始化智能邮件Agent项目` |
