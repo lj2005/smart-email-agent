@@ -236,10 +236,10 @@ cp .env.example .env
 编辑 `.env`，填入你的配置：
 
 ```bash
-# ===== Gmail API =====
+# Gmail API
 GMAIL_CREDENTIALS_PATH=./credentials.json
 GMAIL_TOKEN_PATH=./external/token.json
-GMAIL_SCOPES=https://www.googleapis.com/auth/gmail.readonly,https://www.googleapis.com/auth/gmail.send
+GMAIL_SCOPES=https://mail.google.com/
 
 # ===== LLM 配置 =====
 # cloud = 阿里百炼 | local = Ollama

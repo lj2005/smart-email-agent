@@ -1,3 +1,8 @@
+# Web 框架
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.5.0
+
 # Gmail API
 google-api-python-client>=2.100.0
 google-auth-oauthlib>=1.1.0
@@ -11,3 +16,7 @@ numpy>=1.24.0
 
 # 环境变量
 python-dotenv>=1.0.0
+
+# 评估框架（可选，运行 evaluation/ 下脚本时需要）
+# pytest>=7.0.0
+# deepeval>=0.20.0
