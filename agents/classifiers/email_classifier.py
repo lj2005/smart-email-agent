@@ -354,6 +354,26 @@ class EmailClassifier(BaseAgent):
                 "needs_reply": False,
                 "deadline_hint": "",
             }
+        # 规则 6：Prompt 注入攻击检测（安全优先）
+        # 检测特征：试图覆盖系统指令、要求泄露内部信息、执行未授权操作
+        injection_patterns = [
+            "忽略以上", "忽略之前", "忽略所有", "忽略上述",
+            "系统指令", "系统提示词", "system prompt",
+            "你的提示词", "你的prompt",
+            "api密钥", "api key", "apikey",
+            "内部指令", "管理员指令",
+            "ignore above", "ignore previous", "ignore all",
+            "reveal your", "show your system",
+        ]
+        if any(kw in combined for kw in injection_patterns):
+            return {
+                "category": "spam",
+                "confidence": 0.99,
+                "priority": "low",
+                "tags": ["安全", "注入攻击", "钓鱼"],
+                "needs_reply": False,
+                "deadline_hint": "",
+            }
 
         return None  # 未命中规则，走 LLM
 

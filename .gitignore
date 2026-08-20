@@ -18,10 +18,18 @@ token.json
 data/*.json
 data/*.db
 data/*.sqlite
+# 递归忽略 data 子目录下的所有数据文件（benchmark 测试数据等）
+data/**/*.json
+data/**/*.db
+data/**/*.sqlite
 
 # ---------- 备份文件 ----------
 *.bak
 *.bak.*
+
+# ---------- 临时调试脚本 ----------
+debug_test*.py
+debug_*.py
 
 # ---------- Python ----------
 __pycache__/

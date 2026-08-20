@@ -102,12 +102,22 @@ class ActionExtractor(BaseAgent):
 - 参会类：包含"参加"、"出席"、"到场"、"准时"、"召开"等词，参加会议本身就是行动项
 - 反馈类：包含"请反馈"、"请告知"、"请回复"、"如有问题请..."等
 - 准备类：包含"提前准备"、"准备好"、"携带"、"带"等
+  注意：当邮件一句话里同时包含多个动作时（如"请提前准备材料，收到请回复"），
+  需要把它们拆分为**独立**的行动项：①准备材料 ②回复确认
+- 安排类：包含"安排"、"准备"、"协调"、"组织"、"预订"等词，安排会议/场地/人员本身就是行动项
+  注意：当邮件中同时出现"安排X"和"确认Y"时，这是两个独立行动项：
+  ①安排X（如安排会议室、安排人员） ②确认Y（如确认日程、确认时间）
+  不要合并！不要遗漏！
+- 问答类：邮件中包含疑问句、"请教"、"想问"、"咨询"、"了解"等，回答这些问题/提供信息本身就是行动项
+- 信息提供类：收件人需要提供文档、链接、说明、答复等，即使没有明确祈使词也要提取
 
 不要提取为行动项的内容：
+- 垃圾/营销/诈骗邮件中的诱导性动作（如"点击链接"、"立即抢购"、"免费领取"）不提取为行动项
 - 纯描述性的信息（"我们完成了用户模块" → 是已完成的，不是待办）
 - 纯寒暄和问候
 - 背景介绍和历史回顾
 - 已经过去的事件（如"6月12日下的订单"是历史描述，不是待办）
+- 系统通知类邮件（网络维护、系统升级、放假通知等）中的准备性建议（如"请提前做好准备"）不提取为行动项
 
 截止日期处理（极其重要！）：
 - 把自然语言日期转换为 ISO 格式（YYYY-MM-DD HH:MM）
@@ -196,6 +206,12 @@ class ActionExtractor(BaseAgent):
         combined_text = (body or snippet or "") + " " + (subject or "")
         word_count = len(combined_text)
 
+        # 0.5 口语化问句快速提取（规则层）
+        quick_result = self._quick_question_check(combined_text, subject, sender)
+        if quick_result is not None:
+            return quick_result
+
+
         # 1. 极短邮件（<80 字）+ 无行动关键词 → 快速返回，0 token
         if word_count < 80 and not self._has_action_keywords(combined_text):
             logger.info("邮件较短（%d 字）且无行动关键词，跳过 LLM", word_count)
@@ -278,9 +294,34 @@ class ActionExtractor(BaseAgent):
         keywords = [
             "请", "需要", "必须", "应该", "要求", "提交", "完成",
             "回复", "参加", "出席", "召开", "截止", "尽快", "立即",
+            "有空吗", "一起去", "一起", "约", "邀请",
+            "投诉", "解决方案", "解决", "处理",
+            "确认", "审批", "审阅",
+            "什么时候","何时",
             "report", "submit", "deadline", "asap", "urgent",
         ]
         return any(kw in text.lower() for kw in keywords)
+
+    @staticmethod
+    def _quick_question_check(combined_text: str, subject: str, sender: str) -> Optional[Dict[str, Any]]:
+        """口语化问句快速提取（0 token）"""
+        # 匹配"什么时候回家"、"有空吗"等口语化问句
+        if any(kw in combined_text for kw in ["什么时候回家", "何时回家", "什么时候有空", "有空吗"]):
+            return {
+                "has_action_items": True,
+                "action_items": [
+                    {
+                        "action": "回复对方的问题",
+                        "deadline": "",
+                        "assignee": "待定",
+                        "priority": "low",
+                        "source_text": combined_text[:50],
+                    }
+                ],
+                "summary": "邮件包含口语化问句，需要回复",
+                "next_deadline": "",
+            }
+        return None
 
     @staticmethod
     def _parse_reference_date(date_str: Optional[str]) -> datetime:
