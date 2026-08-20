@@ -1,0 +1,98 @@
+# ════════════════════════════════════════════════════════════
+# Docker 构建忽略清单
+# 作用：减小镜像构建上下文体积，加速构建，避免敏感信息进入镜像
+# ════════════════════════════════════════════════════════════
+
+# ===== 敏感文件（绝对不能进入镜像）=====
+.env
+.env.local
+.env.*.local
+credentials.json
+external/token.json
+*.pem
+*.key
+
+# ===== 版本控制 =====
+.git
+.gitignore
+.gitattributes
+.github/
+.gitlab-ci.yml
+
+# ===== Docker 自身文件 =====
+Dockerfile
+*.Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# ===== Python 缓存与虚拟环境 =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.hypothesis/
+
+# ===== Node.js 缓存与构建产物 =====
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+frontend/node_modules/
+frontend/dist/
+frontend/build/
+.npm/
+.yarn/
+
+# ===== 数据与日志 =====
+data/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# ===== 文档与测试截图 =====
+docs/
+screenshots/
+*.md
+!README.md
+LICENSE
+
+# ===== IDE / 编辑器配置 =====
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ===== 备份文件 =====
+*.bak
+*.bak.*
+*.orig
+
+# ===== 操作系统临时文件 =====
+*.tmp
+*.temp
+.cache/
+
+# ===== 评估脚本与示例数据（运行时不需要）=====
+evaluation/
+examples/
+samples/

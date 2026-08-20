@@ -288,6 +288,111 @@ npm run dev
 
 打开浏览器访问 http://localhost:5173 即可使用。
 
+### 5. Docker 一键启动（推荐）
+
+如果不想手动安装 Python / Node 环境，可使用 Docker 一键启动整个项目。
+
+#### 前置条件
+
+- [Docker](https://docs.docker.com/get-docker/) 20+
+- [Docker Compose](https://docs.docker.com/compose/install/) v2+（新版 Docker Desktop 已内置）
+
+#### 操作步骤
+
+1. **准备配置文件**（首次使用）
+
+   ```bash
+   # 环境变量
+   cp .env.example .env
+   # 编辑 .env 填入 DASHSCOPE_API_KEY 等
+
+   # Gmail OAuth 凭据（从 Google Cloud Console 下载）
+   # 将 credentials.json 放到项目根目录
+   ```
+
+2. **首次 Gmail 授权**（容器内无法弹出浏览器，需在宿主机先完成一次）
+
+   ```bash
+   # 在宿主机执行（需本机已装 Python + 依赖）
+   pip install -r requirements.txt
+   python scripts/setup_gmail.py      # 弹出浏览器完成 OAuth，生成 external/token.json
+   # 也可用 python scripts/reauth_gmail.py 重新授权
+   ```
+
+3. **一键启动**
+
+   ```bash
+   # 构建并后台启动前后端
+   docker compose up -d --build
+
+   # 查看日志
+   docker compose logs -f
+
+   # 查看服务状态
+   docker compose ps
+   ```
+
+4. **访问应用**
+
+   | 服务 | 地址 |
+   |------|------|
+   | 前端 | http://localhost:8080 |
+   | 后端 API | http://localhost:8000 |
+   | API 文档（Swagger） | http://localhost:8000/docs |
+
+5. **停止与清理**
+
+   ```bash
+   # 停止容器
+   docker compose down
+
+   # 停止并删除数据卷（清空草稿 / 任务数据库）
+   docker compose down -v
+   ```
+
+#### Docker 架构说明
+
+```
+┌──────────────────────────────────────────────────────┐
+│                    宿主机 (Host)                       │
+│                                                       │
+│   浏览器  ──> :8080  ─────────────────────┐            │
+│                                            ▼            │
+│   ┌─────────────────────────────────────────┐          │
+│   │ smart-email-frontend  (nginx:alpine)    │          │
+│   │  - 托管 React 静态文件                   │          │
+│   │  - 反向代理 /api/ 到 backend:8000       │          │
+│   └────────────────┬────────────────────────┘          │
+│                    │                                    │
+│                    ▼                                    │
+│   ┌─────────────────────────────────────────┐          │
+│   │ smart-email-backend  (python:3.11-slim) │          │
+│   │  - FastAPI + Uvicorn                    │          │
+│   │  - 4 个 Agent + Gmail 客户端             │          │
+│   └────────────────┬────────────────────────┘          │
+│                    │                                    │
+│                    ▼                                    │
+│   data/ (挂载卷) → drafts.db / tasks.db                │
+└──────────────────────────────────────────────────────┘
+```
+
+#### 涉及的 Docker 文件
+
+| 文件 | 作用 |
+|------|------|
+| [backend/Dockerfile](backend/Dockerfile) | 后端镜像：Python 3.11-slim + 依赖 + 健康检查 |
+| [frontend/Dockerfile](frontend/Dockerfile) | 前端镜像：多阶段构建（Node 构建 + Nginx 托管） |
+| [frontend/nginx.conf](frontend/nginx.conf) | Nginx 配置：静态文件 + API 反向代理 |
+| [docker-compose.yml](docker-compose.yml) | 编排前后端服务、网络、卷挂载 |
+| [.dockerignore](.dockerignore) | 构建上下文排除清单（防止敏感文件进镜像） |
+
+#### 常见问题
+
+- **后端启动报 `token.json not found`**：未在宿主机完成 Gmail 授权，请按步骤 2 操作。
+- **前端访问 8080 端口被占用**：修改 `docker-compose.yml` 中 `ports: - "8080:80"` 的左侧端口。
+- **LLM 调用失败**：检查 `.env` 中 `DASHSCOPE_API_KEY` 是否正确，容器是否能访问外网。
+- **国内拉取镜像慢**：可在 Docker Desktop 配置国内镜像加速器。
+
 ---
 
 ## 📡 API 接口概览
