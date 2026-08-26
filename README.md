@@ -239,7 +239,8 @@ cp .env.example .env
 # Gmail API
 GMAIL_CREDENTIALS_PATH=./credentials.json
 GMAIL_TOKEN_PATH=./external/token.json
-GMAIL_SCOPES=https://mail.google.com/
+# 使用 gmail.modify（读取/发送/管理标签，不含永久删除），避免 agent 越权删除邮件
+GMAIL_SCOPES=https://www.googleapis.com/auth/gmail.modify
 
 # ===== LLM 配置 =====
 # cloud = 阿里百炼 | local = Ollama

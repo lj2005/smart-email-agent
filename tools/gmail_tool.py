@@ -3,12 +3,17 @@ GmailTool —— Gmail 工具接口
 
 设计目标：
     作为 Agent 的工具接口，让 Agent 能通过统一的工具协议操作 Gmail
-    （读取 / 搜索 / 发送 / 标记已读）。适配 agents.base_agent.Tool
+    （读取 / 搜索 / 标记已读）。适配 agents.base_agent.Tool
     的工具描述规范（name / description / execute / get_schema）。
+
+    安全说明：
+        工具白名单有意不暴露 send_email / delete / move 等写操作，
+        所有发送一律走草稿审批流程（POST /drafts/{id}/send 由用户显式触发），
+        避免 LLM 在工具模式下绕过审批直接发信。
 
 职责：
     - 包装 GmailClient，把邮件操作结果格式化为文本
-    - 支持 action：read_emails / search_emails / send_email / mark_as_read
+    - 支持 action：read_emails / search_emails / mark_as_read
     - 提供 name / description / get_schema 元信息，供 BaseAgent 工具系统注册
 
 典型用法：
@@ -79,8 +84,11 @@ class GmailTool:
     支持的 action：
         - read_emails:    读取邮件列表
         - search_emails:  按查询语法搜索邮件
-        - send_email:     发送新邮件
         - mark_as_read:   标记邮件为已读
+
+    安全约束：
+        不暴露 send_email / delete / move 等写操作。所有发送走草稿审批流程，
+        由用户在 POST /drafts/{id}/send 显式触发，避免 LLM 自动发信。
 
     属性：
         gmail_client: 关联的 GmailClient 实例
@@ -107,7 +115,7 @@ class GmailTool:
     @property
     def description(self) -> str:
         """工具描述。"""
-        return "查询和管理Gmail邮件（读取/搜索/发送/标记已读）"
+        return "查询和管理Gmail邮件（读取/搜索/标记已读，不含发送）"
 
     # ------------------------------------------------------------------
     # 执行
@@ -118,7 +126,7 @@ class GmailTool:
 
         Args:
             action: 操作类型，支持 read_emails / search_emails /
-                    send_email / mark_as_read
+                    mark_as_read
             **kwargs: 操作参数（见各 action 的说明）
 
         Returns:
@@ -128,7 +136,6 @@ class GmailTool:
             read_emails(limit=10, query='', include_body=False,
                         label_ids=None)
             search_emails(query, limit=10, include_body=False)
-            send_email(to, subject, body, cc=None, bcc=None, html=False)
             mark_as_read(message_id)
         """
         logger.info("执行 Gmail 操作：action=%s, kwargs=%s", action, list(kwargs.keys()))
@@ -138,14 +145,13 @@ class GmailTool:
                 return self._do_read_emails(**kwargs)
             elif action == "search_emails":
                 return self._do_search_emails(**kwargs)
-            elif action == "send_email":
-                return self._do_send_email(**kwargs)
             elif action == "mark_as_read":
                 return self._do_mark_as_read(**kwargs)
             else:
                 msg = (
                     f"不支持的操作：{action}"
-                    "（支持 read_emails/search_emails/send_email/mark_as_read）"
+                    "（支持 read_emails/search_emails/mark_as_read；"
+                    "send_email 已禁用，发送请走草稿审批流程）"
                 )
                 logger.warning(msg)
                 return msg
@@ -214,37 +220,6 @@ class GmailTool:
             lines.append(self._format_email_brief(i, mail))
 
         logger.info("search_emails 完成，query=%r, 返回 %d 封", query, len(emails))
-        return "\n".join(lines)
-
-    def _do_send_email(self, **kwargs) -> str:
-        """发送邮件并格式化为文本。"""
-        to = kwargs.get("to")
-        subject = kwargs.get("subject")
-        body = kwargs.get("body")
-        if not to or not subject or body is None:
-            return (
-                "发送邮件失败：缺少必要参数 to / subject / body。"
-                "示例：execute('send_email', to='a@b.com', subject='标题', body='正文')"
-            )
-
-        cc = kwargs.get("cc")
-        bcc = kwargs.get("bcc")
-        html = bool(kwargs.get("html", False))
-
-        resp = self.gmail_client.send_email(
-            to=to, subject=subject, body=body, cc=cc, bcc=bcc, html=html,
-        )
-
-        lines = [
-            "邮件发送成功：",
-            f"  收件人：{to}",
-            f"  主题：{subject}",
-            f"  ID：{resp.get('id', '')}",
-        ]
-        if resp.get("threadId"):
-            lines.append(f"  会话 ID：{resp['threadId']}")
-
-        logger.info("send_email 完成：id=%s", resp.get("id"))
         return "\n".join(lines)
 
     def _do_mark_as_read(self, **kwargs) -> str:
@@ -340,27 +315,6 @@ class GmailTool:
                             },
                         },
                         "required": ["query"],
-                    },
-                },
-                "send_email": {
-                    "description": "发送新邮件",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "to": {
-                                "type": "string",
-                                "description": "收件人（多个用逗号分隔）",
-                            },
-                            "subject": {"type": "string", "description": "主题"},
-                            "body": {"type": "string", "description": "正文"},
-                            "cc": {"type": "string", "description": "抄送（可选）"},
-                            "bcc": {"type": "string", "description": "密送（可选）"},
-                            "html": {
-                                "type": "boolean",
-                                "description": "True 时 body 视为 HTML，默认 false",
-                            },
-                        },
-                        "required": ["to", "subject", "body"],
                     },
                 },
                 "mark_as_read": {

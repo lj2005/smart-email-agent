@@ -74,9 +74,11 @@ logger.setLevel(logging.DEBUG)
 #   gmail.send      —— 发送
 #   gmail.modify    —— 修改（移动/标记/删除标签，不包含永久删除）
 #   gmail.compose   —— 草稿
-# 这里使用 gmail.modify（涵盖读取/发送/管理），不使用永久删除权限
+# 默认使用 gmail.modify（涵盖读取/发送/管理标签），不含永久删除权限，
+# 避免 agent 误调用 messages().delete() 造成不可恢复的数据丢失。
+# 如需更严格，可改为 gmail.readonly + gmail.compose（只读+草稿，不发送）。
 DEFAULT_SCOPES = [
-    "https://mail.google.com/",
+    "https://www.googleapis.com/auth/gmail.modify",
 ]
 
 # 默认请求字段：只取需要的字段，减少返回数据量
