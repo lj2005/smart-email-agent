@@ -28,13 +28,14 @@ print()
 client = GmailClient(
     credentials_path=os.getenv("GMAIL_CREDENTIALS_PATH", "credentials.json"),
     token_path=os.getenv("GMAIL_TOKEN_PATH", "external/token.json"),
-    scopes=["https://mail.google.com/"],
+    # 不显式传 scopes，让 GmailClient 按 .env 的 GMAIL_SCOPES 解析
+    # （当前为 gmail.modify，不含永久删除权限）
 )
 
 print("✅ 授权成功！正在读取邮件验证...")
 
 # 读取最近 1 封邮件验证
-emails = client.list_messages(max_results=1)
+emails = client.read_emails(limit=1)
 print(f"✅ 验证成功，读取到 {len(emails)} 封邮件")
 if emails:
     e = emails[0]
